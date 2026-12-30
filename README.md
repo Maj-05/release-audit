@@ -1,4 +1,4 @@
-# Release Audit 0.1.0
+# Release Audit 0.2.0
 
 发布插件、小型模型或静态站点前，离线检查一个 ZIP 的打包路径、完整性和可选的预期摘要。Python 3.10+ 标准库（含 zlib），无需安装依赖。复制 release_audit.py 即可使用。
 
@@ -20,6 +20,20 @@ python3 release_audit.py --sha256 "HEX" --json release.zip
 ```
 
 退出码 0 表示全部选定检查通过，1 表示检查失败、无法读取或超出支持范围，2 表示参数错误（stderr，无 JSON）。以短横线开头的文件名请放在 -- 后。
+
+## 可选的发布清单检查
+
+用示例包验证 CI 命令。以下检查要求两个文件都存在，且不能包含指定的源文件。
+
+```sh
+python3 release_audit.py --json --require site/index.html --require site/说明.txt --forbid site/source.psd demo.zip
+```
+
+- 两个选项都可重复，合计最多 10000 次。同一选项重复同一路径有效。两者指定同一路径、缺少值或路径不合法时退出 2。路径沿用 ZIP 条目的安全规则。以短横线开头的值写作 `--require=-file`。
+- 使用 ZIP 内完整相对路径，分隔符为 /。例如 GitHub 风格包要写 `project-1.0/README.md`。按解码后的字符逐字匹配，区分大小写，不折叠 Unicode 等价形式，不移除顶层目录，不展开通配符。请给含特殊字符的参数加引号，避免 shell 展开。
+- `src` 只匹配文件，`src/` 只匹配显式目录记录。**禁止目录记录不会禁止目录里的文件**。若只有 `src/a.py`，则 `--forbid src/` 通过，`--require src/` 失败。要禁止该文件，请写 `--forbid src/a.py`。
+- 目录、CRC 和可选摘要均通过后才判定清单。命中禁止项返回 forbidden_member，缺少必需项返回 missing_required，两者同时发生时优先报告禁止项。两者均退出 1，JSON 的 ok 为 false、entry 为 null。没有断言时不推断敏感名称。
+- 报告不打印路径。命令行本身可能出现在 shell 历史、进程列表或 CI 日志中。匹配只检查条目名称，无法发现改名、其他路径或嵌套包内的文件。
 
 ## 自动化
 

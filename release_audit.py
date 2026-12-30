@@ -10,7 +10,7 @@ import sys
 import unicodedata
 import zlib
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 MIB = 1 << 20
 ARCHIVE, MEMBER, TOTAL = 128*MIB, 128*MIB, 512*MIB
 COUNT, DIRECTORY, BLOCK = 10000, 8*MIB, 65536
@@ -62,7 +62,7 @@ def check_extra(data, pos, length):
         require(tag in (0x5455, 0x7875, 0x000a), "unsupported_extra")
 
 
-def directory(data, report):
+def directory(data, report, targets):
     end = data.rfind(b"PK\x05\x06", max(0, len(data)-65557))
     require(end >= 0)
     disk, start, n, count, size, offset, comment = struct.unpack_from("<4H2IH", data, end+4)
@@ -88,6 +88,7 @@ def directory(data, report):
         require(pos <= end)
         name = raw.decode("utf8" if flags & 2048 else "cp437")
         check_name(name, seen)
+        targets.discard(name)
         kind = stat.S_IFMT(attr >> 16)
         folder = name.endswith("/")
         require(kind in (0, stat.S_IFDIR if folder else stat.S_IFREG)
@@ -139,7 +140,7 @@ def verify(data, begin, packed, remaining, method, expected):
     require(crc == expected, "bad_crc")
 
 
-def audit(path, expected):
+def audit(path, expected, required=(), forbidden=()):
     result = dict(schema=1, version=VERSION, sha256=None, match=None, entries=None,
                   directory="incomplete", crc_checked=0, entry=None, error=None)
     try:
@@ -154,12 +155,16 @@ def audit(path, expected):
         result["sha256"] = hashlib.sha256(data).hexdigest()
         if expected:
             result["match"] = result["sha256"] == expected.lower()
-        for index, item in enumerate(directory(data, result), 1):
+        # Track only requested paths. Never expose archive names in reports.
+        absent = set(required).union(forbidden)
+        for index, item in enumerate(directory(data, result, absent), 1):
             result["entry"] = index
             verify(data, *item)
             result["crc_checked"] += 1
         result["entry"] = None
         require(result["match"] is not False, "hash_mismatch")
+        require(absent.issuperset(forbidden), "forbidden_member")
+        require(absent.isdisjoint(required), "missing_required")
     except Issue as exc:
         result["error"] = str(exc)
     except (struct.error, UnicodeError, zlib.error):
@@ -170,18 +175,48 @@ def audit(path, expected):
     return result
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse may echo an unrecognized argument, including a private path.
+        if any(
+                arg.startswith(("--r", "--f")) for arg in sys.argv[1:]):
+            message = "invalid arguments: check ZIP, SHA-256 and member paths (--help)"
+        super().error(message)
+
+
+def validate_members(parser, required, forbidden):
+    if len(required) + len(forbidden) > COUNT:
+        parser.exit(2, "too many assertions\n")
+    try:
+        for name in required + forbidden:
+            # A legacy CP437 name may be longer when re-encoded as UTF-8.
+            require(len(name) <= 1024, "name_limit")
+            if len(name.encode("utf-8")) > 1024:
+                name.encode("cp437")
+            check_name(name, {})
+    except (Issue, UnicodeError):
+        parser.exit(2, "invalid member path\n")
+    if not set(required).isdisjoint(forbidden):
+        parser.exit(2, "conflicting assertions\n")
+
+
 def main():
     if not sys.stdout.isatty():
         sys.stdout.reconfigure(encoding="utf-8")
-    parser = argparse.ArgumentParser(description="离线检查一个 ZIP 发布包")
+    parser = Parser(description="离线检查一个 ZIP 发布包")
     parser.add_argument("zip")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--sha256", metavar="HEX")
     parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument("--require", metavar="PATH", action="append", default=[],
+                        help="必须存在的精确条目，可重复，目录以 / 结尾")
+    parser.add_argument("--forbid", metavar="PATH", action="append", default=[],
+                        help="禁止存在的精确条目，可重复，不递归")
     args = parser.parse_args()
+    validate_members(parser, args.require, args.forbid)
     if args.sha256 is not None and not re.fullmatch("[0-9a-fA-F]{64}", args.sha256):
         parser.error("SHA-256 需要 64 位十六进制")
-    r = audit(args.zip, args.sha256)
+    r = audit(args.zip, args.sha256, args.require, args.forbid)
     if args.json:
         print(json.dumps(r, sort_keys=True))
     else:
