@@ -1,4 +1,4 @@
-# Release Audit 0.3.0
+# Release Audit 0.4.0
 
 发布插件、小型模型或静态站点前，离线检查一个 ZIP 的打包路径、完整性和可选的预期摘要。Python 3.10+ 标准库（含 zlib），无需安装依赖。复制 release_audit.py 即可使用。
 
@@ -21,6 +21,27 @@ python3 release_audit.py --sha256 "HEX" --json release.zip
 
 退出码 0 表示全部选定检查通过，1 表示检查失败、无法读取或超出支持范围，2 表示参数错误（stderr，无 JSON）。以短横线开头的文件名请放在 -- 后。
 
+## 比较两个版本的发布清单
+
+```sh
+python3 release_audit.py --compare old.zip new.zip
+python3 release_audit.py --json --compare old.zip new.zip
+```
+
+先指定旧包，再指定新包。**成功比较会显示变动条目的完整归档路径**，请留意终端和 CI 日志的可见范围。两个包依次独立执行单包的路径、结构、资源上限和 CRC 校验，各自计算整个 ZIP 的 SHA-256。每包分别计限，比较模式只接受一组包和可选的 --json。预期摘要与清单断言请单独运行单包命令。
+
+比较 JSON 使用 mode 为 compare 的独立结构，包含 schema（1）、version、ok、old、new 和 diff。old、new 各为单包报告。两包均通过时退出 0，即使清单有变化也一样。diff 包含三个按 Unicode 码点排序的路径数组。
+
+|字段|判定|
+|---|---|
+|added|仅新包存在|
+|removed|仅旧包存在|
+|changed|同名条目的未压缩字节数或 CRC-32 不同|
+
+任一包未通过则退出 1，diff 为 null，可检查 old.error 和 new.error。参数错误退出 2，无 JSON。CI 应先检查退出码，再按需要判断三个数组是否为空。
+
+按完整路径逐字符比较，区分大小写和 Unicode 表示。只计显式条目，目录以 / 结尾，不合成隐式父目录。改名、移动或顶层版本目录变化会列为删除与新增。忽略顺序、时间戳、压缩方式、权限等元数据差异，不展开嵌套包。**大小和 CRC-32 只提供变更线索**。即使三个数组均为空，也不能证明内容逐字节一致、安全或来源可信。CRC-32 不提供密码学证明。
+
 ## 可选的发布清单检查
 
 用示例包验证 CI 命令。以下检查要求两个文件都存在，且不能包含指定的源文件。
@@ -33,7 +54,7 @@ python3 release_audit.py --json --require site/index.html --require site/说明.
 - 使用 ZIP 内完整相对路径，分隔符为 /。例如 GitHub 风格包要写 `project-1.0/README.md`。按解码后的字符逐字匹配，区分大小写，不折叠 Unicode 等价形式，不移除顶层目录，不展开通配符。请给含特殊字符的参数加引号，避免 shell 展开。
 - `src` 只匹配文件，`src/` 只匹配显式目录记录。**仅用 --forbid 禁止目录记录不会禁止目录里的文件**。若只有 `src/a.py`，则 `--forbid src/` 通过，`--require src/` 失败。要禁止该文件，请写 `--forbid src/a.py`。
 - 目录、CRC 和可选摘要均通过后才判定清单。命中禁止项返回 forbidden_member，缺少必需项返回 missing_required，两者同时发生时优先报告禁止项。两者均退出 1，JSON 的 ok 为 false、entry 为 null。没有断言时不推断敏感名称。
-- 报告不打印路径。命令行本身可能出现在 shell 历史、进程列表或 CI 日志中。匹配只检查条目名称，无法发现改名、其他路径或嵌套包内的文件。
+- 单包报告不打印路径。命令行本身可能出现在 shell 历史、进程列表或 CI 日志中。匹配只检查条目名称，无法发现改名、其他路径或嵌套包内的文件。
 
 ### 按目录检查后代
 
@@ -61,7 +82,7 @@ python3 release_audit.py --json --require-tree site/ --forbid-tree site/src/ dem
 3. missing_required 缺少必需的精确条目
 4. missing_tree 必需的目录没有后代
 
-## 自动化
+## 单包自动化
 
 合法调用带 --json 时 stdout 为单行对象。schema 1 包含以下字段。
 
@@ -83,7 +104,7 @@ python3 release_audit.py --json --require-tree site/ --forbid-tree site/src/ dem
 
 ## 边界
 
-只打开指定的本地普通文件，不跟随末级符号链接。请使用可信本地路径，避免网络挂载、设备路径及并发替换。一次读入最多 128 MiB 加一个探测字节，超过上限不计算摘要。目录最多 8 MiB、10000 条，名称最多 1024 字节、64 层。单条解压上限 128 MiB，累计 512 MiB。以 64 KiB 分块解码，超出声明长度一个字节即失败。内存还需容纳目录索引和 Python 运行时，无硬性运行时间限制。
+只打开显式指定的本地普通文件，不跟随末级符号链接。请使用可信本地路径，避免网络挂载、设备路径及并发替换。一次读入最多 128 MiB 加一个探测字节，超过上限不计算摘要。目录最多 8 MiB、10000 条，名称最多 1024 字节、64 层。单条解压上限 128 MiB，累计 512 MiB。以 64 KiB 分块解码，超出声明长度一个字节即失败。内存还需容纳目录索引和 Python 运行时，无硬性运行时间限制。
 
 仅支持经典单卷 ZIP、Stored 和 Deflate、UTF-8 标志或默认 CP437。要求本地记录连续且与目录同序。拒绝加密、ZIP64、前置程序和未知扩展字段，仅接受 0x5455、0x7875、0x000a 元数据字段。某些合法 ZIP 也会被拒绝。
 
