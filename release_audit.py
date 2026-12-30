@@ -10,7 +10,7 @@ import sys
 import unicodedata
 import zlib
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 MIB = 1 << 20
 ARCHIVE, MEMBER, TOTAL = 128*MIB, 128*MIB, 512*MIB
 COUNT, DIRECTORY, BLOCK = 10000, 8*MIB, 65536
@@ -69,7 +69,7 @@ def ancestors(name):
             yield name[:i+1]
 
 
-def directory(data, report, targets, trees):
+def directory(data, report, targets, trees, manifest):
     end = data.rfind(b"PK\x05\x06", max(0, len(data)-65557))
     require(end >= 0)
     disk, start, n, count, size, offset, comment = struct.unpack_from("<4H2IH", data, end+4)
@@ -123,6 +123,8 @@ def directory(data, report, targets, trees):
         else:
             require(header[6:9] == values)
         require(cursor <= offset)
+        if manifest is not None:
+            manifest[name] = (length, crc)
         items.append((begin, packed, length, method, crc))
     require(pos == end and cursor == offset, "layout")
     report.update(directory="passed", entry=None)
@@ -149,7 +151,8 @@ def verify(data, begin, packed, remaining, method, expected):
     require(crc == expected, "bad_crc")
 
 
-def audit(path, expected, required=(), forbidden=(), required_trees=(), forbidden_trees=()):
+def audit(path, expected, required=(), forbidden=(), required_trees=(), forbidden_trees=(),
+          *, manifest=None):
     result = dict(schema=1, version=VERSION, sha256=None, match=None, entries=None,
                   directory="incomplete", crc_checked=0, entry=None, error=None)
     try:
@@ -167,7 +170,7 @@ def audit(path, expected, required=(), forbidden=(), required_trees=(), forbidde
         # Track only requested paths. Never expose archive names in reports.
         absent = set(required).union(forbidden)
         empty = set(required_trees).union(forbidden_trees)
-        for index, item in enumerate(directory(data, result, absent, empty), 1):
+        for index, item in enumerate(directory(data, result, absent, empty, manifest), 1):
             result["entry"] = index
             verify(data, *item)
             result["crc_checked"] += 1
@@ -185,6 +188,35 @@ def audit(path, expected, required=(), forbidden=(), required_trees=(), forbidde
         result["error"] = "io_error"
     result["ok"] = result["error"] is None
     return result
+
+
+def compare(old_path, new_path):
+    """Keep only name, uncompressed size and CRC between sequential audits."""
+    old, new = {}, {}
+    before = audit(old_path, None, manifest=old)
+    after = audit(new_path, None, manifest=new)
+    ok = before["ok"] and after["ok"]
+    diff = None
+    if ok:
+        diff = dict(added=sorted(new.keys() - old.keys()),
+                    removed=sorted(old.keys() - new.keys()),
+                    changed=sorted(k for k in old.keys() & new.keys() if old[k] != new[k]))
+    return dict(mode="compare", schema=1, version=VERSION, ok=ok,
+                old=before, new=after, diff=diff)
+
+
+def print_comparison(report):
+    if not report["ok"]:
+        print("校验失败，未生成差异清单")
+        for side, label in (("old", "旧包"), ("new", "新包")):
+            print(label, report[side]["error"] or "通过")
+        return
+    print("按未压缩大小和 CRC-32 比较，仅提供变更线索，不能证明内容相同或安全")
+    for key, label in (("added", "新增"), ("removed", "删除"), ("changed", "变更")):
+        names = report["diff"][key]
+        print(label, len(names))
+        for name in names:
+            print(" ", repr(name))
 
 
 class Parser(argparse.ArgumentParser):
@@ -235,9 +267,11 @@ def validate_members(parser, required, forbidden, required_trees, forbidden_tree
 def main():
     if not sys.stdout.isatty():
         sys.stdout.reconfigure(encoding="utf-8")
-    parser = Parser(description="离线检查一个 ZIP 发布包")
+    parser = Parser(description="离线检查 ZIP 发布包或比较两版清单")
     parser.add_argument("zip")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--compare", metavar="OLD", action="append",
+                        help="比较旧包 OLD 与位置参数指定的新包，输出变动条目名")
     parser.add_argument("--sha256", metavar="HEX")
     parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("--require", metavar="PATH", action="append", default=[],
@@ -249,6 +283,16 @@ def main():
     parser.add_argument("--forbid-tree", metavar="DIR/", action="append", default=[],
                         help="目录下不得有后代条目，可重复")
     args = parser.parse_args()
+    if args.compare:
+        if (len(args.compare) != 1 or args.sha256 is not None or args.require
+                or args.forbid or args.require_tree or args.forbid_tree):
+            parser.exit(2, "usage: release_audit.py [--json] --compare OLD NEW\n")
+        report = compare(args.compare[0], args.zip)
+        if args.json:
+            print(json.dumps(report, sort_keys=True))
+        else:
+            print_comparison(report)
+        return int(not report["ok"])
     validate_members(parser, args.require, args.forbid, args.require_tree, args.forbid_tree)
     if args.sha256 is not None and not re.fullmatch("[0-9a-fA-F]{64}", args.sha256):
         parser.error("SHA-256 需要 64 位十六进制")

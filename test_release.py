@@ -227,3 +227,73 @@ class Audit(unittest.TestCase):
     def test_many_trees(self):
         data = make(*(f"group{i}/a" for i in range(10000)))
         self.run_cli(data, None, *(f"--forbid-tree=tmp{i}/" for i in range(500)))
+
+
+class Comparison(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.old = Path(tmp.name, "old.zip")
+        self.new = Path(tmp.name, "new.zip")
+
+    def cli(self, *flags):
+        return subprocess.run([sys.executable, app.__file__, "--compare", self.old,
+                               self.new, *flags], capture_output=True, timeout=20)
+
+    def compare(self, old, new, ok=True):
+        self.old.write_bytes(old)
+        self.new.write_bytes(new)
+        p = self.cli("--json")
+        self.assertEqual(p.returncode, int(not ok), p.stderr)
+        r = json.loads(p.stdout)
+        self.assertEqual((r["mode"], r["schema"], r["ok"]), ("compare", 1, ok))
+        self.assertEqual(r["diff"] is None, not ok)
+        self.assertEqual(set(self.old.parent.iterdir()), {self.old, self.new})
+        return r
+
+    def test_repacked(self):
+        a = make("z", "a")
+        b = make("a", "z", method=8)
+        for other in (a, b):
+            r = self.compare(a, other)
+            self.assertEqual(r["diff"], dict(added=[], removed=[], changed=[]))
+            self.assertEqual(r["new"]["sha256"], hashlib.sha256(other).hexdigest())
+            self.assertEqual(r["old"]["crc_checked"], 2)
+
+    def test_changed(self):
+        for content in (b"SAMPLE", b"longer sample"):
+            r = self.compare(make("remove", "same"), make("same", "add", content=content))
+            self.assertEqual(r["diff"], dict(added=["add"], removed=["remove"],
+                                            changed=["same"]))
+        p = self.cli()
+        self.assertEqual(p.returncode, 0)
+        for text in ("新增 1", "删除 1", "变更 1", "'same'", "CRC-32"):
+            self.assertIn(text, p.stdout.decode("utf8"))
+
+    def test_explicit_directories_and_unicode(self):
+        old = make("a/", "a/x", "é", "模型/", content=b"")
+        new = make("a/x", "e\u0301", "模型", "Z", content=b"")
+        r = self.compare(old, new)
+        self.assertEqual(r["diff"], dict(added=["Z", "e\u0301", "模型"],
+                                        removed=["a/", "é", "模型/"], changed=[]))
+
+    def test_no_partial_results(self):
+        valid = make("private")
+        for bad, code in [(valid.replace(b"sample", b"broken"), "bad_crc"),
+                          (make("../unsafe"), "traversal"), (b"x", "invalid_zip"),
+                          (make("A", "a"), "case_collision"),
+                          (make(*map(str, range(10001))), "directory_limit")]:
+            for side in ("old", "new"):
+                r = self.compare(bad if side == "old" else valid,
+                                 bad if side == "new" else valid, False)
+                self.assertEqual(r[side]["error"], code)
+                self.assertNotIn("private", json.dumps(r))
+        self.assertNotIn(b"private", self.cli().stdout)
+        r = self.compare(b"x", b"y", False)
+        self.assertFalse(r["old"]["ok"] or r["new"]["ok"])
+
+    def test_mode_exclusions(self):
+        for flag in ("--require", "--forbid", "--require-tree", "--forbid-tree",
+                     "--compare", "--sha256"):
+            p = self.cli("--json", flag, "x/")
+            self.assertEqual((p.returncode, p.stdout), (2, b""))
