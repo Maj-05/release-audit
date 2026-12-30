@@ -123,3 +123,51 @@ class Audit(unittest.TestCase):
                               env=dict(os.environ, PYTHONIOENCODING="cp1252"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("CRC 已通过 2/2", proc.stdout.decode("utf-8"))
+
+    def test_default_schema(self):
+        r = self.run_cli(make("private.txt"))
+        self.assertEqual(set(r), set("schema version sha256 match entries directory "
+                                     "crc_checked entry error ok".split()))
+        self.assertEqual(r["schema"], 1)
+
+    def test_exact_members(self):
+        data = make("project-1/index.html", "project-1/说明.txt")
+        self.run_cli(data, None, "--require", "project-1/index.html",
+                     "--require", "project-1/说明.txt", "--require", "project-1/说明.txt",
+                     "--forbid", "index.html", "--forbid", "project-1/INDEX.html")
+        for name in ("index.html", "project-1/Index.html", "project-1/"):
+            self.run_cli(data, "missing_required", "--require", name)
+        self.run_cli(make("é"), "missing_required", "--require", "e\u0301")
+
+    def test_directories(self):
+        data = make("root/", "root/inner/", content=b"")
+        self.run_cli(data, None, "--require", "root/", "--forbid", "root")
+        self.run_cli(data, "forbidden_member", "--forbid", "root/")
+        self.run_cli(make("root/item"), None, "--forbid", "root/")
+
+    def test_priority_and_privacy(self):
+        data = make("private.txt")
+        options = ("--require", "missing.txt", "--forbid", "private.txt")
+        r = self.run_cli(data, "forbidden_member", *options)
+        self.assertEqual(r["crc_checked"], 1)
+        self.assertIsNone(r["entry"])
+        self.assertNotIn("private.txt", json.dumps(r))
+        self.run_cli(data, "hash_mismatch", *options, "--sha256", "0"*64)
+        self.run_cli(data.replace(b"sample", b"broken"), "bad_crc", *options)
+        p = subprocess.run([sys.executable, app.__file__, self.path, *options],
+                           capture_output=True, timeout=10)
+        self.assertEqual(p.returncode, 1)
+        self.assertNotIn(b"private.txt", p.stdout+p.stderr)
+
+    def test_invalid_rules(self):
+        for args in [("--require", ""), ("--require", "../private.txt"),
+                     ("--forbid", "C:/private.txt"), ("--require", "a/*.txt"),
+                     ("--require", "/a"), ("--forbid", "a//b"),
+                     ("--require", "x"*1025), ("--require", "a", "--forbid", "a"),
+                     ("--require", "--private.txt")]:
+            with self.subTest(args=args):
+                p = subprocess.run([sys.executable, app.__file__, "--json", self.path, *args],
+                                   capture_output=True, timeout=10)
+                self.assertEqual(p.returncode, 2)
+                self.assertFalse(p.stdout)
+                self.assertNotIn(b"private.txt", p.stderr)
