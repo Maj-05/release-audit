@@ -10,7 +10,7 @@ import sys
 import unicodedata
 import zlib
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 MIB = 1 << 20
 ARCHIVE, MEMBER, TOTAL = 128*MIB, 128*MIB, 512*MIB
 COUNT, DIRECTORY, BLOCK = 10000, 8*MIB, 65536
@@ -62,7 +62,14 @@ def check_extra(data, pos, length):
         require(tag in (0x5455, 0x7875, 0x000a), "unsupported_extra")
 
 
-def directory(data, report, targets):
+def ancestors(name):
+    """Yield only strict ancestors, including their trailing slash."""
+    for i, char in enumerate(name):
+        if char == "/" and i + 1 < len(name):
+            yield name[:i+1]
+
+
+def directory(data, report, targets, trees):
     end = data.rfind(b"PK\x05\x06", max(0, len(data)-65557))
     require(end >= 0)
     disk, start, n, count, size, offset, comment = struct.unpack_from("<4H2IH", data, end+4)
@@ -89,6 +96,8 @@ def directory(data, report, targets):
         name = raw.decode("utf8" if flags & 2048 else "cp437")
         check_name(name, seen)
         targets.discard(name)
+        if trees:
+            trees.difference_update(ancestors(name))
         kind = stat.S_IFMT(attr >> 16)
         folder = name.endswith("/")
         require(kind in (0, stat.S_IFDIR if folder else stat.S_IFREG)
@@ -140,7 +149,7 @@ def verify(data, begin, packed, remaining, method, expected):
     require(crc == expected, "bad_crc")
 
 
-def audit(path, expected, required=(), forbidden=()):
+def audit(path, expected, required=(), forbidden=(), required_trees=(), forbidden_trees=()):
     result = dict(schema=1, version=VERSION, sha256=None, match=None, entries=None,
                   directory="incomplete", crc_checked=0, entry=None, error=None)
     try:
@@ -157,14 +166,17 @@ def audit(path, expected, required=(), forbidden=()):
             result["match"] = result["sha256"] == expected.lower()
         # Track only requested paths. Never expose archive names in reports.
         absent = set(required).union(forbidden)
-        for index, item in enumerate(directory(data, result, absent), 1):
+        empty = set(required_trees).union(forbidden_trees)
+        for index, item in enumerate(directory(data, result, absent, empty), 1):
             result["entry"] = index
             verify(data, *item)
             result["crc_checked"] += 1
         result["entry"] = None
         require(result["match"] is not False, "hash_mismatch")
         require(absent.issuperset(forbidden), "forbidden_member")
+        require(empty.issuperset(forbidden_trees), "forbidden_tree")
         require(absent.isdisjoint(required), "missing_required")
+        require(empty.isdisjoint(required_trees), "missing_tree")
     except Issue as exc:
         result["error"] = str(exc)
     except (struct.error, UnicodeError, zlib.error):
@@ -184,20 +196,40 @@ class Parser(argparse.ArgumentParser):
         super().error(message)
 
 
-def validate_members(parser, required, forbidden):
-    if len(required) + len(forbidden) > COUNT:
+def validate_members(parser, required, forbidden, required_trees, forbidden_trees):
+    trees = required_trees + forbidden_trees
+    if len(required) + len(forbidden) + len(trees) > COUNT:
         parser.exit(2, "too many assertions\n")
     try:
-        for name in required + forbidden:
+        for name in required + forbidden + trees:
             # A legacy CP437 name may be longer when re-encoded as UTF-8.
             require(len(name) <= 1024, "name_limit")
             if len(name.encode("utf-8")) > 1024:
                 name.encode("cp437")
             check_name(name, {})
+        for root in trees:
+            require(root.endswith("/") and root.count("/") < 64, "invalid_tree")
+            # Leave room for at least one byte of descendant name.
+            if len(root.encode("utf-8")) >= 1024:
+                require(len(root.encode("cp437")) < 1024, "name_limit")
     except (Issue, UnicodeError):
         parser.exit(2, "invalid member path\n")
     if not set(required).isdisjoint(forbidden):
         parser.exit(2, "conflicting assertions\n")
+
+    if trees:
+        blocked = set(forbidden_trees)
+        mandatory = set(required).union(required_trees)
+        if blocked.intersection(required_trees) or any(
+                not blocked.isdisjoint(ancestors(name)) for name in mandatory):
+            parser.exit(2, "conflicting assertions\n")
+        # A required tree needs a directory, even without a directory record.
+        seen = {}
+        try:
+            for name in mandatory:
+                check_name(name, seen)
+        except Issue:
+            parser.exit(2, "incompatible required paths\n")
 
 
 def main():
@@ -212,11 +244,15 @@ def main():
                         help="必须存在的精确条目，可重复，目录以 / 结尾")
     parser.add_argument("--forbid", metavar="PATH", action="append", default=[],
                         help="禁止存在的精确条目，可重复，不递归")
+    parser.add_argument("--require-tree", metavar="DIR/", action="append", default=[],
+                        help="目录下必须有后代条目，可重复")
+    parser.add_argument("--forbid-tree", metavar="DIR/", action="append", default=[],
+                        help="目录下不得有后代条目，可重复")
     args = parser.parse_args()
-    validate_members(parser, args.require, args.forbid)
+    validate_members(parser, args.require, args.forbid, args.require_tree, args.forbid_tree)
     if args.sha256 is not None and not re.fullmatch("[0-9a-fA-F]{64}", args.sha256):
         parser.error("SHA-256 需要 64 位十六进制")
-    r = audit(args.zip, args.sha256, args.require, args.forbid)
+    r = audit(args.zip, args.sha256, args.require, args.forbid, args.require_tree, args.forbid_tree)
     if args.json:
         print(json.dumps(r, sort_keys=True))
     else:

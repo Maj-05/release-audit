@@ -1,4 +1,4 @@
-# Release Audit 0.2.0
+# Release Audit 0.3.0
 
 发布插件、小型模型或静态站点前，离线检查一个 ZIP 的打包路径、完整性和可选的预期摘要。Python 3.10+ 标准库（含 zlib），无需安装依赖。复制 release_audit.py 即可使用。
 
@@ -29,11 +29,37 @@ python3 release_audit.py --sha256 "HEX" --json release.zip
 python3 release_audit.py --json --require site/index.html --require site/说明.txt --forbid site/source.psd demo.zip
 ```
 
-- 两个选项都可重复，合计最多 10000 次。同一选项重复同一路径有效。两者指定同一路径、缺少值或路径不合法时退出 2。路径沿用 ZIP 条目的安全规则。以短横线开头的值写作 `--require=-file`。
+- 两个精确匹配选项都可重复。同一选项重复同一路径有效。两者指定同一路径、缺少值或路径不合法时退出 2。路径沿用 ZIP 条目的安全规则。以短横线开头的值写作 `--require=-file`。
 - 使用 ZIP 内完整相对路径，分隔符为 /。例如 GitHub 风格包要写 `project-1.0/README.md`。按解码后的字符逐字匹配，区分大小写，不折叠 Unicode 等价形式，不移除顶层目录，不展开通配符。请给含特殊字符的参数加引号，避免 shell 展开。
-- `src` 只匹配文件，`src/` 只匹配显式目录记录。**禁止目录记录不会禁止目录里的文件**。若只有 `src/a.py`，则 `--forbid src/` 通过，`--require src/` 失败。要禁止该文件，请写 `--forbid src/a.py`。
+- `src` 只匹配文件，`src/` 只匹配显式目录记录。**仅用 --forbid 禁止目录记录不会禁止目录里的文件**。若只有 `src/a.py`，则 `--forbid src/` 通过，`--require src/` 失败。要禁止该文件，请写 `--forbid src/a.py`。
 - 目录、CRC 和可选摘要均通过后才判定清单。命中禁止项返回 forbidden_member，缺少必需项返回 missing_required，两者同时发生时优先报告禁止项。两者均退出 1，JSON 的 ok 为 false、entry 为 null。没有断言时不推断敏感名称。
 - 报告不打印路径。命令行本身可能出现在 shell 历史、进程列表或 CI 日志中。匹配只检查条目名称，无法发现改名、其他路径或嵌套包内的文件。
+
+### 按目录检查后代
+
+```sh
+python3 release_audit.py --json --require-tree site/ --forbid-tree site/src/ demo.zip
+```
+
+每个 `--require-tree DIR/` 要求该目录下至少有一个后代条目，每个 `--forbid-tree DIR/` 禁止该目录下出现任何后代条目。两个选项都可重复。必须写出相对路径和末尾的 `/`，并为后代留出至少一层、一个字节。匹配区分大小写，保留原始 Unicode 字符，不做归一化。每个条目只在路径分隔处查找父目录，最多 63 次集合查询。
+
+|ZIP 中唯一的条目|满足 `--require-tree src/`|满足 `--forbid-tree src/`|
+|---|---|---|
+|`src` 文件或 `src/` 空目录记录|否|是|
+|`src/a.py` 或 `src/sub/a.py`，无需显式父目录|是|否|
+|`src/sub/` 显式空子目录|是|否|
+|`src-old/a`、`Src/a` 或 `other/src/a`|否|是|
+
+若要连目录自身的记录一起排除，组合 `--forbid src/ --forbid-tree src/`。若要确认某个具体文件存在，使用 `--require src/a.py`。目录断言无法证明存在非空文件，也不检查嵌套 ZIP 内的路径，不能保证没有敏感内容。
+
+四种断言合计最多 10000 次。启用目录树检查时，要求禁止树本身有后代、要求其下的条目或子树、必需路径之间存在文件与目录冲突或大小写及规范化冲突，都会在读取 ZIP 前退出 2。要求目录记录同时禁止其后代是允许的。禁止特定文件也允许要求其所在目录有其他后代。
+
+目录和完整性检查通过后，按以下顺序返回首个失败码。任一失败均退出 1，schema 1 的 ok 为 false，entry 为 null，不打印路径。
+
+1. forbidden_member 命中禁止的精确条目
+2. forbidden_tree 命中禁止的后代
+3. missing_required 缺少必需的精确条目
+4. missing_tree 必需的目录没有后代
 
 ## 自动化
 

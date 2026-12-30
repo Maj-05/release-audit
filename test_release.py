@@ -171,3 +171,59 @@ class Audit(unittest.TestCase):
                 self.assertEqual(p.returncode, 2)
                 self.assertFalse(p.stdout)
                 self.assertNotIn(b"private.txt", p.stderr)
+
+    def test_tree_boundaries(self):
+        for name in ("src", "src/", "src-old/a", "src2/a", "x/src/a", "Src/a"):
+            with self.subTest(name=name):
+                data = make(name, content=b"")
+                self.run_cli(data, None, "--forbid-tree", "src/")
+                self.run_cli(data, "missing_tree", "--require-tree", "src/")
+        for name in ("src/item", "src/sub/item", "src/sub/"):
+            data = make(name, content=b"")
+            self.run_cli(data, None, "--require-tree", "src/", "--forbid", "src/")
+            self.run_cli(data, "forbidden_tree", "--forbid-tree", "src/")
+        self.run_cli(make("src/", content=b""), None,
+                     "--require", "src/", "--forbid-tree", "src/")
+
+    def test_tree_combinations(self):
+        data = make("repo-1/é/模型/a", "repo-1/docs/b")
+        self.run_cli(data, None, "--require-tree", "repo-1/", "--require-tree", "repo-1/é/",
+                     "--require-tree", "repo-1/é/", "--forbid-tree", "repo-1/e\u0301/",
+                     "--forbid-tree", "repo-1/é/tmp/", "--require", "repo-1/docs/b")
+        r = self.run_cli(data, "forbidden_tree", "--require-tree", "missing/",
+                         "--forbid-tree", "other/", "--forbid-tree", "repo-1/docs/")
+        self.assertEqual((r["entry"], r["crc_checked"]), (None, 2))
+        self.assertNotIn("repo-1", json.dumps(r))
+
+    def test_tree_priority(self):
+        data = make("private/file")
+        args = ("--forbid-tree", "private/")
+        self.run_cli(data.replace(b"sample", b"broken"), "bad_crc", *args)
+        self.run_cli(data, "hash_mismatch", "--sha256", "0"*64, *args)
+        self.run_cli(make("private/../a"), "traversal", *args)
+        self.path.write_bytes(data)
+        p = subprocess.run([sys.executable, app.__file__, self.path, *args],
+                           capture_output=True, timeout=10)
+        self.assertNotIn(b"private", p.stdout+p.stderr)
+
+    def test_invalid_trees(self):
+        options = [("--require-tree", value) for value in
+                   ("", "private", "../private/", "private//", "C:/", "/a/", "a\\b/",
+                    "*/", "a/"*64, "x"*1023+"/")]
+        options += [("--forbid-tree", "private/", "--require-tree", "private/"),
+                    ("--forbid-tree", "private/", "--require-tree", "private/sub/"),
+                    ("--forbid-tree", "private/", "--require", "private/sub/"),
+                    ("--forbid-tree", "private/", "--require", "private/file"),
+                    ("--require", "Private/file", "--require-tree", "private/"),
+                    ("--require", "private", "--require-tree", "private/sub/")]
+        for args in options:
+            with self.subTest(args=args):
+                p = subprocess.run([sys.executable, app.__file__, "--json", self.path, *args],
+                                   capture_output=True, timeout=10)
+                self.assertEqual(p.returncode, 2)
+                self.assertFalse(p.stdout)
+                self.assertNotIn(b"private", p.stderr)
+
+    def test_many_trees(self):
+        data = make(*(f"group{i}/a" for i in range(10000)))
+        self.run_cli(data, None, *(f"--forbid-tree=tmp{i}/" for i in range(500)))
