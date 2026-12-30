@@ -1,0 +1,52 @@
+# Release Audit 0.1.0
+
+发布插件、小型模型或静态站点前，离线检查一个 ZIP 的打包路径、完整性和可选的预期摘要。Python 3.10+ 标准库（含 zlib），无需安装依赖。复制 release_audit.py 即可使用。
+
+## 快速试用
+
+在源码目录运行。Windows 可将 python3 替换为 python。重定向输出使用 UTF-8。样例脚本只在当前目录新建 demo.zip，已有同名文件时退出。
+
+```sh
+python3 example.py
+python3 release_audit.py demo.zip
+python3 release_audit.py --json demo.zip
+python3 -B -m unittest -v
+```
+
+若已从可信渠道获得发布方提供的 64 位十六进制 SHA-256，可用以下命令比较。将占位符换成实际值。
+
+```sh
+python3 release_audit.py --sha256 "HEX" --json release.zip
+```
+
+退出码 0 表示全部选定检查通过，1 表示检查失败、无法读取或超出支持范围，2 表示参数错误（stderr，无 JSON）。以短横线开头的文件名请放在 -- 后。
+
+## 自动化
+
+合法调用带 --json 时 stdout 为单行对象。schema 1 包含以下字段。
+
+|字段|含义|
+|---|---|
+|schema / version|报告结构版本 / 工具版本|
+|ok / error|布尔结果 / 首个错误码，成功为 null|
+|sha256 / match|整个输入的十六进制摘要 / 是否匹配。无法计算时均为 null，未指定期望值时 match 为 null|
+|directory / entries|passed 或 incomplete / 目录声明条目数，未知为 null|
+|crc_checked / entry|已通过 CRC 的条目数（含目录） / 出错时所在条目序号，从 1 起，无对应项时为 null|
+
+先算摘要，再检查目录和本地头，最后逐条校验实际长度与 CRC-32。结构或 CRC 失败时停止，未完成的条目没有通过验证。即使摘要不符也继续检查，自动化可单独查看 match。
+
+- drive、absolute、traversal、unsafe_name、device 表示路径风险。拒绝反斜杠、空分段、尾点或尾空格、控制与格式字符及常见 Windows 保留名。
+- duplicate、case_collision、type_collision 表示重名、大小写或 Unicode NFC 冲突、文件与目录冲突。special_file 包括按属性标记的符号链接和特殊文件。
+- bad_crc、size_mismatch、hash_mismatch 表示完整性问题，请重新核对打包源与传输过程。
+- invalid_zip、layout、empty_zip、unsupported_zip、unsupported_extra 表示异常或不受支持的包。可尝试重新打包。
+- 后缀 _limit 表示超限。io_error、regular_file_required 表示读取失败或输入类型不符。
+
+## 边界
+
+只打开指定的本地普通文件，不跟随末级符号链接。请使用可信本地路径，避免网络挂载、设备路径及并发替换。一次读入最多 128 MiB 加一个探测字节，超过上限不计算摘要。目录最多 8 MiB、10000 条，名称最多 1024 字节、64 层。单条解压上限 128 MiB，累计 512 MiB。以 64 KiB 分块解码，超出声明长度一个字节即失败。内存还需容纳目录索引和 Python 运行时，无硬性运行时间限制。
+
+仅支持经典单卷 ZIP、Stored 和 Deflate、UTF-8 标志或默认 CP437。要求本地记录连续且与目录同序。拒绝加密、ZIP64、前置程序和未知扩展字段，仅接受 0x5455、0x7875、0x000a 元数据字段。某些合法 ZIP 也会被拒绝。
+
+检查程序不联网、不解压到磁盘、不执行归档内容、不递归扫描嵌套包。仅检查上述规则，不验证所有元数据、特定解压器的路径行为、数字签名、来源、恶意代码、插件功能或模型安全。通过不保证可安全安装或运行。
+
+MIT 许可。测试与示例完全使用合成数据。

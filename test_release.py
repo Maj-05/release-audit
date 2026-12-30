@@ -1,0 +1,125 @@
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import warnings
+import zipfile
+
+import release_audit as app
+
+
+def make(*names, method=0, content=b"sample"):
+    stream = io.BytesIO()
+    with warnings.catch_warnings(), zipfile.ZipFile(stream, "w", method) as archive:
+        warnings.simplefilter("ignore", UserWarning)
+        for name in names:
+            archive.writestr(name, content)
+    return stream.getvalue()
+
+
+class Audit(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name, "test.zip")
+
+    def run_cli(self, data, error=None, *args):
+        if data is not None:
+            self.path.write_bytes(data)
+        proc = subprocess.run([sys.executable, app.__file__, "--json", self.path, *args],
+                              capture_output=True, timeout=10)
+        self.assertEqual(proc.returncode, int(bool(error)), proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["error"], error)
+        self.assertEqual(report["ok"], not error)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+        return report
+
+    def test_hash(self):
+        data = make("说明.txt", "site/index.html", method=8, content=b"x"*200000)
+        digest = hashlib.sha256(data).hexdigest()
+        r = self.run_cli(data, None, "--sha256", digest.upper())
+        self.assertEqual(r["crc_checked"], 2)
+        self.assertTrue(r["match"])
+        self.assertFalse(self.run_cli(data, "hash_mismatch", "--sha256", "0"*64)["match"])
+
+    def test_paths(self):
+        for name, code in [("../x", "traversal"), ("/a", "absolute"), ("D:a", "drive"),
+                           ("con.txt", "device"),
+                           ("x//y", "unsafe_name"), ("a/"*65, "depth_limit")]:
+            with self.subTest(name=name):
+                self.run_cli(make(name), code)
+        # ZipInfo converts backslashes on Windows. Patch only the two names.
+        for byte in (0, 92):
+            data = bytearray(make("a?b"))
+            data[31] = data[data.index(b"PK\x01\x02")+47] = byte
+            self.run_cli(data, "unsafe_name")
+
+    def test_collisions(self):
+        self.run_cli(make("a", "a"), "duplicate")
+        self.run_cli(make("A/x", "a/y"), "case_collision")
+        self.run_cli(make("a/b", "a"), "type_collision")
+
+    def test_special(self):
+        for mode in (0o120777, 0o010600):
+            info = zipfile.ZipInfo("special")
+            info.external_attr = mode << 16
+            self.run_cli(make(info), "special_file")
+
+    def test_damage(self):
+        self.run_cli(b"broken", "invalid_zip")
+        self.run_cli(make(), "empty_zip")
+        r = self.run_cli(make("a", "b").replace(b"sample", b"broken", 1), "bad_crc")
+        self.assertEqual((r["entry"], r["crc_checked"]), (1, 0))
+        self.run_cli(make("a", method=12), "unsupported_zip")
+
+    def test_limits(self):
+        with self.path.open("wb") as stream:
+            stream.truncate(app.ARCHIVE+1)
+        self.assertIsNone(self.run_cli(None, "archive_limit")["sha256"])
+        self.run_cli(make(*map(str, range(10001))), "directory_limit")
+        for n, code in [(1, "size_mismatch"), (app.MEMBER+1, "size_limit")]:
+            data = bytearray(make("a", method=8, content=b"a"*1000000))
+            for pos in (22, data.index(b"PK\x01\x02")+24):
+                struct.pack_into("<I", data, pos, n)
+            self.run_cli(data, code)
+
+    def test_total(self):
+        data = bytearray(make("a", "b", "c", "d", "e", method=8))
+        for sig, delta in [(b"PK\x03\x04", 22), (b"PK\x01\x02", 24)]:
+            start = 0
+            for _ in range(5):
+                start = data.index(sig, start)+delta
+                struct.pack_into("<I", data, start, app.MEMBER)
+        self.run_cli(data, "size_limit")
+
+    def test_extra(self):
+        item = zipfile.ZipInfo("file")
+        item.extra = struct.pack("<HH", 0x7075, 0)
+        self.run_cli(make(item), "unsupported_extra")
+
+    def test_streamed_zip(self):
+        class Pipe(io.BytesIO):
+            def seek(self, *args):
+                raise io.UnsupportedOperation
+
+        pipe = Pipe()
+        with zipfile.ZipFile(pipe, "w", 8) as archive:
+            archive.writestr("x/", b"")
+            archive.writestr("x/a", b"data")
+        self.run_cli(pipe.getvalue())
+
+    def test_report(self):
+        subprocess.run([sys.executable, Path(app.__file__).with_name("example.py")],
+                       cwd=self.path.parent, check=True, timeout=10)
+        proc = subprocess.run([sys.executable, app.__file__, "demo.zip"],
+                              cwd=self.path.parent, capture_output=True, timeout=10,
+                              env=dict(os.environ, PYTHONIOENCODING="cp1252"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("CRC 已通过 2/2", proc.stdout.decode("utf-8"))
